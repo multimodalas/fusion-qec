@@ -27,9 +27,9 @@ _repo_root = os.path.dirname(
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from src.qec.discovery.population_engine import DiscoveryEngine
-from src.qec.archive.storage import DiscoveryArchive
-from src.qec.utils.artifact_metadata import generate_run_metadata
+from qec.discovery.population_engine import DiscoveryEngine
+from qec.archive.storage import DiscoveryArchive
+from qec.utils.artifact_metadata import generate_run_metadata
 
 
 def main() -> None:
@@ -93,6 +93,7 @@ def main() -> None:
         "num_checks": args.num_checks,
         "variable_degree": args.variable_degree,
         "check_degree": args.check_degree,
+        "init_strategy": args.init_strategy,
     }
 
     print(f"QLDPC Discovery Engine v11.0.0")
@@ -100,6 +101,14 @@ def main() -> None:
     print(f"  Population: {args.population}")
     print(f"  Generations: {args.generations}")
     print(f"  Seed: {args.seed}")
+    print(f"  Init strategy: {args.init_strategy}")
+    print(f"  Decoder-aware: {args.decoder_aware}")
+    if args.decoder_aware:
+        print(f"  BP trials: {args.bp_trials}")
+        print(f"  BP iterations: {args.bp_iterations}")
+    print(f"  Memetic optimization: {args.memetic_optimization}")
+    if args.memetic_optimization:
+        print(f"  Local steps: {args.local_steps}")
     print(f"  Archive: {args.archive_path}")
     print(f"  Decoder-aware: {args.decoder_aware}")
     if args.decoder_aware:

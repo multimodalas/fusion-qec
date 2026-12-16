@@ -11,11 +11,23 @@ No use of Python ``hash()`` (salted per process; forbidden).
 
 from __future__ import annotations
 
-import struct
+import copy
 import zlib
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+# ── Cross-call deterministic cache (INV-003) ────────────────────────
+# Content-addressed cache for compute_bp_dynamics_metrics results.
+# Safe because the function is pure and deterministic (INV-001).
+# Keys are derived from input content only (no id(), no hash()).
+# Module-level, single-process, not persisted.
+# Cache stores deep copies; returns deep copies — mutation-safe.
+
+_CROSS_CALL_CACHE: Dict[tuple, dict] = {}
+_CROSS_CALL_CACHE_ENABLED: bool = True
+_CACHE_HITS: int = 0
+_CACHE_MISSES: int = 0
 
 # ── Centralized defaults ─────────────────────────────────────────────
 
@@ -77,6 +89,33 @@ def _sign(x: np.ndarray) -> np.ndarray:
     return np.where(x < 0, -1, 1)
 
 
+def _precompute_signs_and_sigs(
+    normed_llr: List[np.ndarray],
+) -> Tuple[List[np.ndarray], List[int]]:
+    """Pre-compute sign vectors and CRC32 signatures for all LLR vectors.
+
+    _sign() is a pure deterministic function: given the same immutable
+    input vector it always returns the same output.  Pre-computing once
+    eliminates redundant recomputation across MSI, CPI, TSL, GOS, BTI.
+
+    Returns
+    -------
+    signs : list of np.ndarray
+        ``signs[i] = _sign(normed_llr[i])`` for each trace element.
+    crc_sigs : list of int
+        ``crc_sigs[i] = crc32(signs[i].astype(int8).tobytes())`` for each
+        trace element.  Used by CPI and BTI.
+    """
+    signs: List[np.ndarray] = []
+    crc_sigs: List[int] = []
+    for vec in normed_llr:
+        s = _sign(vec)
+        s.flags.writeable = False  # immutability guard
+        signs.append(s)
+        crc_sigs.append(zlib.crc32(s.astype(np.int8).tobytes()) & 0xFFFFFFFF)
+    return signs, crc_sigs
+
+
 # ── Metric implementations ──────────────────────────────────────────
 
 
@@ -84,6 +123,7 @@ def _compute_msi(
     llr_trace: List[np.ndarray],
     energy_trace: list,
     params: Dict[str, Any],
+    _signs: Optional[List[np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """MSI — Metastability Index.
 
@@ -111,12 +151,11 @@ def _compute_msi(
     if w_llr < 2:
         flip_rate = 0.0
     else:
-        tail_llr = llr_trace[-w_llr:]
         total_flips = 0
         total_vars = 0
-        for t in range(1, len(tail_llr)):
-            s_prev = _sign(tail_llr[t - 1])
-            s_curr = _sign(tail_llr[t])
+        for t in range(n_llr - w_llr + 1, n_llr):
+            s_prev = _signs[t - 1] if _signs is not None else _sign(llr_trace[t - 1])
+            s_curr = _signs[t] if _signs is not None else _sign(llr_trace[t])
             total_flips += int(np.sum(s_prev != s_curr))
             total_vars += len(s_prev)
         flip_rate = float(total_flips) / max(total_vars, 1)
@@ -135,6 +174,7 @@ def _compute_msi(
 def _compute_cpi(
     llr_trace: List[np.ndarray],
     params: Dict[str, Any],
+    _crc_sigs: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """CPI — Cycle Periodicity Index.
 
@@ -148,16 +188,21 @@ def _compute_cpi(
     if w < 2:
         return {"cpi_period": None, "cpi_strength": 0.0}
 
-    tail = llr_trace[-w:]
-
-    # Build deterministic signatures from sign vectors using CRC32
-    signatures: List[int] = []
-    for vec in tail:
-        sign_vec = _sign(vec)
-        # Pack signs as bytes for CRC32
-        sign_bytes = sign_vec.astype(np.int8).tobytes()
-        sig = zlib.crc32(sign_bytes) & 0xFFFFFFFF
-        signatures.append(sig)
+    # Use pre-computed CRC32 signatures if available
+    if _crc_sigs is not None:
+        assert len(_crc_sigs) == n_iters, (
+            f"CPI: pre-computed CRC sigs length {len(_crc_sigs)} != "
+            f"llr_trace length {n_iters}"
+        )
+        signatures = _crc_sigs[-w:]
+    else:
+        tail = llr_trace[-w:]
+        signatures = []
+        for vec in tail:
+            sign_vec = _sign(vec)
+            sign_bytes = sign_vec.astype(np.int8).tobytes()
+            sig = zlib.crc32(sign_bytes) & 0xFFFFFFFF
+            signatures.append(sig)
 
     # If all signatures are identical, there is no oscillation.
     unique_sigs = set(signatures)
@@ -189,6 +234,7 @@ def _compute_cpi(
 def _compute_tsl(
     llr_trace: List[np.ndarray],
     params: Dict[str, Any],
+    _signs: Optional[List[np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """TSL — Trapping Set Likelihood.
 
@@ -200,16 +246,16 @@ def _compute_tsl(
     if n_iters < 1:
         return {"tsl": 0.0, "disagreement_count": 0, "total_checked": 0}
 
-    final_sign = _sign(llr_trace[-1])
+    final_sign = _signs[-1] if _signs is not None else _sign(llr_trace[-1])
     w = min(W, n_iters - 1)  # exclude final iteration from comparison
     if w < 1:
         return {"tsl": 0.0, "disagreement_count": 0, "total_checked": 0}
 
-    tail = llr_trace[-(w + 1):-1]  # last w iterations before final
     disagreements = 0
     total = 0
-    for vec in tail:
-        s = _sign(vec)
+    # Iterate over last w iterations before final (indices n-w-1 .. n-2)
+    for i in range(n_iters - w - 1, n_iters - 1):
+        s = _signs[i] if _signs is not None else _sign(llr_trace[i])
         disagreements += int(np.sum(s != final_sign))
         total += len(s)
 
@@ -306,6 +352,7 @@ def _compute_cvne(
 def _compute_gos(
     llr_trace: List[np.ndarray],
     params: Dict[str, Any],
+    _signs: Optional[List[np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """GOS — Global Oscillation Score.
 
@@ -327,9 +374,9 @@ def _compute_gos(
                 f"expected {n_vars}, got {len(vec)} at tail_index={i}"
             )
     flips = np.zeros(n_vars, dtype=np.int32)
-    for t in range(1, len(tail)):
-        s_prev = _sign(tail[t - 1])
-        s_curr = _sign(tail[t])
+    for t in range(n_iters - w + 1, n_iters):
+        s_prev = _signs[t - 1] if _signs is not None else _sign(llr_trace[t - 1])
+        s_curr = _signs[t] if _signs is not None else _sign(llr_trace[t])
         flips += (s_prev != s_curr).astype(np.int32)
 
     max_possible = w - 1
@@ -380,6 +427,7 @@ def _compute_bti(
     energy_trace: list,
     llr_trace: List[np.ndarray],
     params: Dict[str, Any],
+    _crc_sigs: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """BTI — Basin Transition Indicator.
 
@@ -407,11 +455,18 @@ def _compute_bti(
     w_llr = min(W, n_llr)
     sig_changes = 0
     if w_llr >= 2:
-        tail_llr = llr_trace[-w_llr:]
-        sigs: List[int] = []
-        for vec in tail_llr:
-            sign_bytes = _sign(vec).astype(np.int8).tobytes()
-            sigs.append(zlib.crc32(sign_bytes) & 0xFFFFFFFF)
+        if _crc_sigs is not None:
+            assert len(_crc_sigs) == n_llr, (
+                f"BTI: pre-computed CRC sigs length {len(_crc_sigs)} != "
+                f"llr_trace length {n_llr}"
+            )
+            sigs = _crc_sigs[-w_llr:]
+        else:
+            tail_llr = llr_trace[-w_llr:]
+            sigs = []
+            for vec in tail_llr:
+                sign_bytes = _sign(vec).astype(np.int8).tobytes()
+                sigs.append(zlib.crc32(sign_bytes) & 0xFFFFFFFF)
         for i in range(1, len(sigs)):
             if sigs[i] != sigs[i - 1]:
                 sig_changes += 1
@@ -560,6 +615,56 @@ def classify_bp_regime(
     }
 
 
+# ── Cross-call cache helpers (INV-003) ────────────────────────────────
+
+
+def _normalize_param_value(v: Any) -> Any:
+    """Convert numpy scalar types to Python natives for deterministic cache keys."""
+    if isinstance(v, np.generic):
+        return v.item()
+    return v
+
+
+def _make_cache_key(
+    llr_trace: list,
+    energy_trace: list,
+    correction_vectors: Optional[list],
+    effective_params: Dict[str, Any],
+) -> tuple:
+    """Build a deterministic content-based cache key.
+
+    Uses raw byte content of arrays — no Python hash(), no id().
+    """
+    # LLR trace: normalize then concatenate bytes
+    llr_parts: List[bytes] = []
+    for x in llr_trace:
+        arr = np.asarray(x, dtype=np.float64).ravel()
+        llr_parts.append(arr.tobytes())
+    llr_bytes = b"".join(llr_parts)
+
+    # Energy trace: canonical float64 bytes (handles None)
+    if energy_trace is None or len(energy_trace) == 0:
+        energy_bytes = b""
+    else:
+        energy_bytes = np.asarray(energy_trace, dtype=np.float64).ravel().tobytes()
+
+    # Correction vectors: None ≡ [] (both produce b"")
+    if correction_vectors is not None and len(correction_vectors) > 0:
+        cv_parts: List[bytes] = []
+        for cv in correction_vectors:
+            cv_parts.append(np.asarray(cv, dtype=np.float64).ravel().tobytes())
+        cv_bytes: bytes = b"".join(cv_parts)
+    else:
+        cv_bytes = b""
+
+    # Params: sorted tuple of items with normalized values
+    frozen_params = tuple(
+        sorted((k, _normalize_param_value(v)) for k, v in effective_params.items())
+    )
+
+    return (llr_bytes, energy_bytes, cv_bytes, frozen_params)
+
+
 # ── Public API ────────────────────────────────────────────────────────
 
 
@@ -594,6 +699,16 @@ def compute_bp_dynamics_metrics(
     if params is not None:
         p.update(params)
 
+    # ── Cross-call cache lookup (INV-003) ────────────────────────────
+    global _CACHE_HITS, _CACHE_MISSES
+    cache_key = None
+    if _CROSS_CALL_CACHE_ENABLED and llr_trace and energy_trace:
+        cache_key = _make_cache_key(llr_trace, energy_trace,
+                                    correction_vectors, p)
+        if cache_key in _CROSS_CALL_CACHE:
+            _CACHE_HITS += 1
+            return copy.deepcopy(_CROSS_CALL_CACHE[cache_key])
+
     # ── Trace length validation (fail-fast on mismatched inputs) ─────
     T_llr = len(llr_trace) if llr_trace else 0
     T_E = len(energy_trace) if energy_trace else 0
@@ -622,15 +737,20 @@ def compute_bp_dynamics_metrics(
                     f"got {len(vec)} at iteration {i}"
                 )
 
-    # Compute all metrics
-    msi = _compute_msi(normed_llr, energy_trace, p)
-    cpi = _compute_cpi(normed_llr, p)
-    tsl = _compute_tsl(normed_llr, p)
+    # Pre-compute sign vectors and CRC32 signatures once (INV-001).
+    # _sign() is pure and deterministic; pre-computing eliminates
+    # redundant recomputation across MSI, CPI, TSL, GOS, BTI.
+    signs, crc_sigs = _precompute_signs_and_sigs(normed_llr)
+
+    # Compute all metrics (passing pre-computed data internally)
+    msi = _compute_msi(normed_llr, energy_trace, p, _signs=signs)
+    cpi = _compute_cpi(normed_llr, p, _crc_sigs=crc_sigs)
+    tsl = _compute_tsl(normed_llr, p, _signs=signs)
     lec = _compute_lec(energy_trace, p)
     cvne = _compute_cvne(correction_vectors, p)
-    gos = _compute_gos(normed_llr, p)
+    gos = _compute_gos(normed_llr, p, _signs=signs)
     eds = _compute_eds(energy_trace, p)
-    bti = _compute_bti(energy_trace, normed_llr, p)
+    bti = _compute_bti(energy_trace, normed_llr, p, _crc_sigs=crc_sigs)
 
     metrics = {
         "msi": msi["msi"],
@@ -659,8 +779,15 @@ def compute_bp_dynamics_metrics(
     # Classify regime
     classification = classify_bp_regime(metrics)
 
-    return {
+    result = {
         "metrics": metrics,
         "regime": classification["regime"],
         "evidence": classification["evidence"],
     }
+
+    # ── Cross-call cache store (INV-003) ─────────────────────────────
+    if cache_key is not None:
+        _CROSS_CALL_CACHE[cache_key] = copy.deepcopy(result)
+        _CACHE_MISSES += 1
+
+    return result

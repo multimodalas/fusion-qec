@@ -21,13 +21,15 @@ from typing import Any
 
 import numpy as np
 
-from src.qec.fitness.fitness_engine import FitnessEngine
-from src.qec.discovery.guided_mutations import apply_guided_mutation
-from src.qec.discovery.repair_operators import (
+from qec.fitness.fitness_engine import FitnessEngine
+from qec.discovery.guided_mutations import apply_guided_mutation, OPERATORS
+from qec.discovery.local_optimizer import LocalGraphOptimizer
+from qec.discovery.repair_operators import (
     repair_tanner_graph,
     validate_tanner_graph,
 )
-from src.qec.generation.tanner_graph_generator import generate_tanner_graph_candidates
+from qec.generation.tanner_graph_generator import generate_tanner_graph_candidates
+from qec.generation.peg_generator import generate_peg_population
 
 
 _ROUND = 12
@@ -139,6 +141,10 @@ class DiscoveryEngine:
             # Apply mutations
             children = self.apply_mutations(parents, gen_seed)
 
+            # Memetic local search on top individuals
+            if self.memetic_optimization and children:
+                children = self.apply_memetic_step(children, gen_seed)
+
             # Preserve elite
             self.preserve_elite(children)
 
@@ -164,12 +170,20 @@ class DiscoveryEngine:
         Parameters
         ----------
         spec : dict[str, Any]
-            Graph generation specification.
+            Graph generation specification.  If ``init_strategy`` is
+            ``"peg"``, uses PEG-seeded generation.  Otherwise uses the
+            default random generator.
         """
         init_seed = _derive_seed(self.seed, "init_pop")
-        raw = generate_tanner_graph_candidates(
-            spec, self.population_size, base_seed=init_seed,
-        )
+
+        if spec.get("init_strategy") == "peg":
+            raw = generate_peg_population(
+                spec, self.population_size, base_seed=init_seed,
+            )
+        else:
+            raw = generate_tanner_graph_candidates(
+                spec, self.population_size, base_seed=init_seed,
+            )
 
         self._population = []
         for i, rc in enumerate(raw):
@@ -271,6 +285,10 @@ class DiscoveryEngine:
         """
         children = []
 
+        # Use centralized operator name list from guided_mutations
+        from qec.discovery.guided_mutations import _OPERATORS
+        operators = _OPERATORS
+
         for i, parent in enumerate(parents):
             mut_seed = _derive_seed(gen_seed, f"mutate_{i}")
             if self.decoder_aware:
@@ -322,6 +340,73 @@ class DiscoveryEngine:
                 "generation": self._generation,
             }
             children.append(child)
+
+        return children
+
+    def apply_memetic_step(
+        self,
+        children: list[dict[str, Any]],
+        gen_seed: int,
+    ) -> list[dict[str, Any]]:
+        """Apply local optimization to the top 20% of children.
+
+        Parameters
+        ----------
+        children : list[dict[str, Any]]
+            Child candidates after mutation.
+        gen_seed : int
+            Seed for this generation.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            Children with top individuals locally optimized.
+        """
+        if not children:
+            return children
+
+        # Evaluate unevaluated children first so we can rank them
+        for child in children:
+            if child["fitness"] is None:
+                result = self._fitness_engine.evaluate(child["H"])
+                child["fitness"] = result["composite"]
+                child["metrics"] = result["metrics"]
+
+        # Sort by fitness descending
+        ranked = sorted(
+            range(len(children)),
+            key=lambda i: (
+                -(children[i].get("fitness") or float("-inf")),
+                children[i].get("code_id", ""),
+            ),
+        )
+
+        # Apply local optimization to top 20%
+        n_optimize = max(1, len(children) // 5)
+        top_indices = set(ranked[:n_optimize])
+
+        for idx in sorted(top_indices):
+            child = children[idx]
+            memetic_seed = _derive_seed(gen_seed, f"memetic_{idx}")
+
+            optimizer = LocalGraphOptimizer(
+                max_steps=self.local_steps,
+                seed=memetic_seed,
+            )
+            H_optimized = optimizer.optimize(child["H"], self._fitness_engine)
+
+            # Accept only if optimization changed the matrix
+            if not np.array_equal(H_optimized, child["H"]):
+                new_result = self._fitness_engine.evaluate(H_optimized)
+                children[idx] = {
+                    "code_id": _matrix_id(H_optimized),
+                    "H": H_optimized,
+                    "fitness": new_result["composite"],
+                    "metrics": new_result["metrics"],
+                    "parent_id": child.get("code_id"),
+                    "operator": f"{child.get('operator', 'unknown')}+local",
+                    "generation": child.get("generation", self._generation),
+                }
 
         return children
 

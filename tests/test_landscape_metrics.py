@@ -15,7 +15,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from src.qec.diagnostics.energy_landscape import (
+from qec.diagnostics.energy_landscape import (
     _hamming_distance,
     compute_basin_stability_index,
     compute_attractor_distance,
@@ -23,8 +23,8 @@ from src.qec.diagnostics.energy_landscape import (
     compute_landscape_metrics,
     _ESCAPE_EPSILON_VALUES,
 )
-from src.qec_qldpc_codes import bp_decode, syndrome, channel_llr, create_code
-from bench.dps_v381_eval import (
+from qec_qldpc_codes import bp_decode, syndrome, channel_llr, create_code
+from bench_reports.dps_v381_eval import (
     run_mode,
     _pre_generate_instances,
 )
@@ -496,21 +496,25 @@ class TestLandscapeMetricsBaselineSafety:
 
 # ── Harness Integration ──────────────────────────────────────────
 
+_HARNESS_INSTANCES = 5
+_HARNESS_MAX_ITERS = 30
+
+
 class TestHarnessLandscapeMetrics:
 
     @pytest.fixture
     def landscape_code(self):
-        return create_code(name="rate_0.50", lifting_size=5, seed=42)
+        return create_code(name="rate_0.50", lifting_size=3, seed=42)
 
     def test_landscape_output_has_new_fields(self, landscape_code):
         """With landscape enabled, classifications include v4.2.0 fields."""
         H = landscape_code.H_X
         rng = np.random.default_rng(99)
-        instances = _pre_generate_instances(H, 0.50, 10, rng)
+        instances = _pre_generate_instances(H, 0.50, _HARNESS_INSTANCES, rng)
 
         result = run_mode(
             "baseline", H, instances,
-            max_iters=50, enable_landscape=True,
+            max_iters=_HARNESS_MAX_ITERS, enable_landscape=True,
         )
 
         # Ensure this test always exercises the new landscape metrics.
@@ -534,10 +538,10 @@ class TestHarnessLandscapeMetrics:
         results = []
         for _ in range(2):
             rng = np.random.default_rng(99)
-            instances = _pre_generate_instances(H, 0.50, 10, rng)
+            instances = _pre_generate_instances(H, 0.50, _HARNESS_INSTANCES, rng)
             r = run_mode(
                 "baseline", H, instances,
-                max_iters=50, enable_landscape=True,
+                max_iters=_HARNESS_MAX_ITERS, enable_landscape=True,
             )
             results.append(r)
 

@@ -1,3 +1,6 @@
+# Rust
+tui/target/
+
 # Python
 __pycache__/
 *.py[cod]
@@ -40,6 +43,9 @@ venv.bak/
 # Jupyter Notebook
 .ipynb_checkpoints
 
+# Artifacts
+artifacts/
+
 # pytest
 .pytest_cache/
 .coverage
@@ -52,12 +58,18 @@ dmypy.json
 
 # CSV files
 *.csv
+!benchmarks/qutrit_decoder_v1/
+!benchmarks/qutrit_decoder_v1/*.csv
 
 # PDF files
 *.pdf
 
 # HTML files
 *.html
+!viz/index.html
+
+# Benchmark output artifacts
+benchmark_v68_*.json
 
 # OS files
 .DS_Store

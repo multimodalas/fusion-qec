@@ -23,8 +23,10 @@ from typing import Any
 
 # Ensure imports resolve from repository root.
 _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _repo_root not in sys.path:
-    sys.path.insert(0, _repo_root)
+_repo_src = os.path.join(_repo_root, "src")
+for _path in (_repo_root, _repo_src):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import numpy as np
 

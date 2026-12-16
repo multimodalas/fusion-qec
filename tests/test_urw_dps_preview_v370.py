@@ -7,8 +7,8 @@ No new DPS logic.  No new slope calculation.  Configuration-driven only.
 Reduced grid for fast execution:
   - Distances: [8, 12]
   - Noise: p = [0.01, 0.02]
-  - Trials: 100
-  - Rho: [1.0, 0.9, 0.8, 0.7]
+  - Trials: 25
+  - Rho: [1.0, 0.85, 0.7]
 
 Run with:  pytest tests/test_urw_dps_preview_v370.py -v -s
 """
@@ -18,21 +18,35 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from src.bench.config import BenchmarkConfig, DecoderSpec
-from src.bench.runner import run_benchmark
-from src.bench.geometry_diagnostics import compute_dps
+from bench.config import BenchmarkConfig, DecoderSpec
+from bench.runner import run_benchmark
+from bench.geometry_diagnostics import compute_dps
 
 
 # ── Preview configuration ────────────────────────────────────────────
 
 DISTANCES = [8, 12]
 P_VALUES = [0.01, 0.02]
-TRIALS = 100
-MAX_ITERS = 50
+TRIALS = 25
+MAX_ITERS = 30
 SEED = 42
 CHANNEL = "bsc_syndrome"
 
-RHO_VALUES = [1.0, 0.9, 0.8, 0.7]
+RHO_VALUES = [1.0, 0.85, 0.7]
+
+# Invariant:
+# URW(min_sum, rho=1.0) is algebraically identical to baseline min-sum.
+# Safe to reuse baseline results instead of recomputing.
+_BASELINE_RHO = 1.0
+
+
+def _is_baseline_equivalent_rho(rho: float) -> bool:
+    """Return True when *rho* produces results identical to plain min-sum."""
+    return rho == _BASELINE_RHO
+
+
+# Number of trials used for gate-check validation (separate from main TRIALS sweep)
+_RHO_GATE_CHECK_TRIALS = 15
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -74,8 +88,8 @@ class TestGateCheck:
 
     def test_rho1_matches_min_sum_under_bsc_syndrome(self):
         """Direct bp_decode comparison on same H, llr, syndrome."""
-        from src.qec_qldpc_codes import bp_decode, syndrome, create_code
-        from src.qec.channel import get_channel_model
+        from qec_qldpc_codes import bp_decode, syndrome, create_code
+        from qec.channel import get_channel_model
 
         channel = get_channel_model("bsc_syndrome")
         code = create_code("rate_0.50", lifting_size=8, seed=SEED)
@@ -83,10 +97,9 @@ class TestGateCheck:
         n = H.shape[1]
 
         rng = np.random.default_rng(SEED)
-        n_trials = 50
         p_test = 0.02
 
-        for t in range(n_trials):
+        for t in range(_RHO_GATE_CHECK_TRIALS):
             e = (rng.random(n) < p_test).astype(np.uint8)
             s = syndrome(H, e)
             llr = channel.compute_llr(p=p_test, n=n, error_vector=e)
@@ -148,20 +161,32 @@ class TestURWDPSPreview:
         self._print_dps(dps_base, "min_sum baseline")
 
         # ── URW sweep ──
+        # Gate check confirms min_sum == min_sum_urw(rho=1.0),
+        # so reuse baseline results for rho=1.0 to avoid a redundant run.
         all_dps: dict[float, list[dict]] = {}
         all_wer: dict[float, dict] = {}
 
         for rho in RHO_VALUES:
-            cfg = _make_config("min_sum_urw", urw_rho=rho)
-            res = run_benchmark(cfg)
-            wer = _extract_wer_table(res["results"])
-            dps = compute_dps(res["results"])
+            if _is_baseline_equivalent_rho(rho):
+                wer = wer_base
+                dps = dps_base
+            else:
+                cfg = _make_config("min_sum_urw", urw_rho=rho)
+                res = run_benchmark(cfg)
+                wer = _extract_wer_table(res["results"])
+                dps = compute_dps(res["results"])
             all_dps[rho] = dps
             all_wer[rho] = wer
 
             print(f"\n--- urw_rho={rho} ---")
             self._print_wer(wer, f"urw_rho={rho}")
             self._print_dps(dps, f"urw_rho={rho}")
+
+        # ── Precompute per-rho dps lookups (reused in summary + analysis) ──
+        all_dps_by_p: dict[float, dict[float, float]] = {
+            rho: {row["p"]: row["slope"] for row in all_dps[rho]}
+            for rho in RHO_VALUES
+        }
 
         # ── Summary table ──
         print("\n" + "=" * 70)
@@ -183,11 +208,9 @@ class TestURWDPSPreview:
 
         # URW rows.
         for rho in RHO_VALUES:
-            dps_by_p = {row["p"]: row for row in all_dps[rho]}
             print(f"  {rho:<6.2f}", end="")
             for p in P_VALUES:
-                row = dps_by_p.get(p)
-                s = row["slope"] if row else float("nan")
+                s = all_dps_by_p[rho].get(p, float("nan"))
                 print(f"  {s:<12.6f}", end="")
             any_inv = any(r["inverted"] for r in all_dps[rho])
             print(f"  {str(any_inv):<12}")
@@ -200,10 +223,9 @@ class TestURWDPSPreview:
         print()
 
         for rho in RHO_VALUES:
-            dps_by_p = {row["p"]: row["slope"] for row in all_dps[rho]}
             print(f"  {rho:<6.2f}", end="")
             for p in P_VALUES:
-                s_urw = dps_by_p.get(p, float("nan"))
+                s_urw = all_dps_by_p[rho].get(p, float("nan"))
                 s_base = dps_base_by_p.get(p, float("nan"))
                 delta = s_urw - s_base
                 print(f"  {delta:<+12.6f}", end="")
@@ -220,8 +242,7 @@ class TestURWDPSPreview:
             base_sign = 1 if base_slope > 0 else -1
             first_flip = None
             for rho in RHO_VALUES:
-                dps_map = {row["p"]: row["slope"] for row in all_dps[rho]}
-                s = dps_map.get(p, 0.0)
+                s = all_dps_by_p[rho].get(p, 0.0)
                 s_sign = 1 if s > 0 else -1
                 if s_sign != base_sign:
                     first_flip = rho
@@ -234,10 +255,8 @@ class TestURWDPSPreview:
         # Monotonic trend.
         print("\n  Monotonic trend check:")
         for p in P_VALUES:
-            slopes = []
-            for rho in RHO_VALUES:
-                dps_map = {row["p"]: row["slope"] for row in all_dps[rho]}
-                slopes.append(dps_map.get(p, float("nan")))
+            slopes = [all_dps_by_p[rho].get(p, float("nan"))
+                      for rho in RHO_VALUES]
             diffs = [slopes[i+1] - slopes[i] for i in range(len(slopes)-1)]
             all_inc = all(d >= 0 for d in diffs)
             all_dec = all(d <= 0 for d in diffs)

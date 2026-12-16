@@ -17,11 +17,12 @@ Fully deterministic: no randomness, no global state, no input mutation.
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Any
 
 import numpy as np
 
-from src.qec.fitness.spectral_metrics import (
+from qec.fitness.spectral_metrics import (
     compute_nbt_spectral_radius,
     compute_girth_spectrum,
     compute_ace_spectrum,
@@ -110,6 +111,10 @@ class FitnessEngine:
             if decoder_aware else None
         )
 
+        # Lazy-initialize decoder-aware components
+        self._trapping_detector = None
+        self._bp_probe = None
+
     def evaluate(self, H: np.ndarray) -> dict[str, Any]:
         """Compute composite fitness for a parity-check matrix.
 
@@ -133,6 +138,11 @@ class FitnessEngine:
             return self._cache[h]
 
         metrics = self._compute_metrics(H_arr)
+
+        if self._decoder_aware:
+            da_metrics = self._compute_decoder_aware_metrics(H_arr)
+            metrics.update(da_metrics)
+
         components = self._compute_components(metrics)
         composite = sum(components.values())
 

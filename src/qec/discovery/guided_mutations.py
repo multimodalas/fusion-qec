@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from src.qec.fitness.spectral_metrics import (
+from qec.fitness.spectral_metrics import (
     compute_nbt_spectral_radius,
     compute_girth_spectrum,
     compute_ace_spectrum,
@@ -710,6 +710,24 @@ def trapping_set_pressure_mutation(
 # -----------------------------------------------------------
 # Dispatcher
 # -----------------------------------------------------------
+
+
+# Centralized operator registry (v12.0.0).
+# Import this list in other modules to prevent drift.
+OPERATORS = [
+    spectral_edge_pressure_mutation,
+    cycle_pressure_mutation,
+    ace_repair_mutation,
+    girth_preserving_rewire,
+    expansion_driven_rewire,
+    ipr_trapping_pressure_mutation,
+    trapping_set_pressure_mutation,
+    residual_guided_mutation,
+    absorbing_set_pressure_mutation,
+    residual_cluster_mutation,
+    spectral_localization_mutation,
+    nonbacktracking_flow_mutation,
+]
 
 
 _OPERATOR_FUNCTIONS = {
