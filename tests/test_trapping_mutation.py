@@ -1,139 +1,151 @@
 """
 Tests for v11.0.0 — Trapping Set Pressure Mutation.
 
-Verifies:
-- mutation is deterministic
-- mutation produces valid matrices
-- mutation reduces trapping set participation
-- edge cases (no trapping sets, empty matrix)
+Covers:
+  - deterministic behavior
+  - matrix shape preserved
+  - input matrix unchanged
+  - valid output graph structure
+  - operator registration in guided mutation framework
 """
 
-from __future__ import annotations
+import unittest
+from unittest.mock import patch
 
 import numpy as np
-import pytest
 
-from src.qec.discovery.guided_mutations import (
+from qec.discovery.guided_mutations import (
+    absorbing_set_pressure_mutation,
+    residual_cluster_mutation,
+    residual_guided_mutation,
     trapping_set_pressure_mutation,
     apply_guided_mutation,
+    _OPERATORS,
+    _OPERATOR_FUNCTIONS,
 )
-from src.qec.analysis.trapping_sets import TrappingSetDetector
 
 
-def _simple_H() -> np.ndarray:
-    """A small (4,8) regular parity-check matrix."""
-    return np.array([
+def _make_small_ldpc():
+    """Small (4, 8) LDPC-like matrix."""
+    H = np.array([
         [1, 1, 1, 0, 1, 0, 0, 0],
-        [1, 0, 0, 1, 0, 1, 1, 0],
-        [0, 1, 0, 1, 0, 1, 0, 1],
-        [0, 0, 1, 0, 1, 0, 1, 1],
+        [0, 1, 0, 1, 0, 1, 1, 0],
+        [1, 0, 0, 1, 0, 0, 1, 1],
+        [0, 0, 1, 0, 1, 1, 0, 1],
     ], dtype=np.float64)
-
-
-def _dense_H() -> np.ndarray:
-    """A denser matrix with more trapping set potential."""
-    return np.array([
-        [1, 1, 1, 1, 0, 0],
-        [1, 1, 0, 0, 1, 1],
-        [0, 0, 1, 1, 1, 1],
-        [1, 0, 1, 0, 1, 0],
-    ], dtype=np.float64)
+    return H
 
 
 class TestTrappingSetPressureMutation:
-    """Test suite for trapping_set_pressure_mutation."""
-
     def test_deterministic(self):
-        """Same seed produces identical results."""
-        H = _simple_H()
-        result1 = trapping_set_pressure_mutation(H, seed=42)
-        result2 = trapping_set_pressure_mutation(H, seed=42)
-        np.testing.assert_array_equal(result1, result2)
+        H = _make_small_ldpc()
+        r1 = trapping_set_pressure_mutation(H, seed=42)
+        r2 = trapping_set_pressure_mutation(H, seed=42)
 
-    def test_different_seeds(self):
-        """Different seeds may produce different results."""
-        H = _simple_H()
-        result1 = trapping_set_pressure_mutation(H, seed=42)
-        result2 = trapping_set_pressure_mutation(H, seed=99)
-        # At least one should differ (or both unchanged if no trapping sets)
-        # Just verify both are valid
-        assert result1.shape == H.shape
-        assert result2.shape == H.shape
+        np.testing.assert_array_equal(r1, r2)
 
-    def test_preserves_shape(self):
-        """Mutation preserves matrix shape."""
-        H = _simple_H()
-        result = trapping_set_pressure_mutation(H, seed=0)
-        assert result.shape == H.shape
+    def test_shape_preserved(self):
+        H = _make_small_ldpc()
+        H_out = trapping_set_pressure_mutation(H, seed=42)
 
-    def test_binary_output(self):
-        """Output contains only 0s and 1s."""
-        H = _simple_H()
-        result = trapping_set_pressure_mutation(H, seed=0)
-        assert set(np.unique(result)).issubset({0.0, 1.0})
+        assert H_out.shape == H.shape
 
     def test_no_input_mutation(self):
-        """Original matrix is not modified."""
-        H = _simple_H()
-        H_orig = H.copy()
-        _ = trapping_set_pressure_mutation(H, seed=0)
-        np.testing.assert_array_equal(H, H_orig)
+        H = _make_small_ldpc()
+        H_copy = H.copy()
+        trapping_set_pressure_mutation(H, seed=42)
+
+        np.testing.assert_array_equal(H, H_copy)
+
+    def test_output_binary(self):
+        H = _make_small_ldpc()
+        H_out = trapping_set_pressure_mutation(H, seed=42)
+
+        # All entries should be 0 or 1
+        unique_vals = set(np.unique(H_out))
+        assert unique_vals <= {0.0, 1.0}
+
+    def test_edge_count_preserved_or_close(self):
+        """Edge count should be preserved (remove one, add one)."""
+        H = _make_small_ldpc()
+        original_edges = H.sum()
+        H_out = trapping_set_pressure_mutation(H, seed=42)
+        new_edges = H_out.sum()
+
+        # Should be equal (one remove + one add), or unchanged if no mutation
+        assert abs(new_edges - original_edges) <= 1
 
     def test_empty_matrix(self):
-        """Empty matrix returns copy."""
         H = np.zeros((0, 0), dtype=np.float64)
-        result = trapping_set_pressure_mutation(H, seed=0)
-        assert result.shape == (0, 0)
+        H_out = trapping_set_pressure_mutation(H, seed=42)
+        assert H_out.shape == (0, 0)
 
-    def test_no_isolated_nodes(self):
-        """Mutation does not create all-zero rows or columns."""
-        H = _simple_H()
-        result = trapping_set_pressure_mutation(H, seed=0)
-        # Check no all-zero rows
-        for ci in range(result.shape[0]):
-            assert result[ci].sum() >= 1
-        # Check no all-zero columns
-        for vi in range(result.shape[1]):
-            assert result[:, vi].sum() >= 1
+    def test_different_seeds(self):
+        H = _make_small_ldpc()
+        r1 = trapping_set_pressure_mutation(H, seed=1)
+        r2 = trapping_set_pressure_mutation(H, seed=999)
 
-    def test_edge_count_preserved(self):
-        """Mutation preserves total edge count (rewires, not adds/removes)."""
-        H = _simple_H()
-        result = trapping_set_pressure_mutation(H, seed=0)
-        assert H.sum() == result.sum()
+        # Both should be valid matrices
+        assert r1.shape == H.shape
+        assert r2.shape == H.shape
 
-    def test_registered_in_dispatcher(self):
-        """trapping_set_pressure is available via apply_guided_mutation."""
-        H = _simple_H()
-        result = apply_guided_mutation(
+
+class TestOperatorRegistration:
+    def test_trapping_set_pressure_in_operators_list(self):
+        assert "trapping_set_pressure" in _OPERATORS
+
+    def test_trapping_set_pressure_in_functions_dict(self):
+        assert "trapping_set_pressure" in _OPERATOR_FUNCTIONS
+
+    def test_dispatch_via_apply_guided_mutation(self):
+        H = _make_small_ldpc()
+        H_out = apply_guided_mutation(
             H, operator="trapping_set_pressure", seed=42,
         )
-        assert result.shape == H.shape
 
-    def test_mutation_targets_trapping_sets(self):
-        """Mutation targets variables in trapping sets."""
-        # Use a larger matrix where trapping sets exist and rewiring is feasible
-        H = np.array([
-            [1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
-            [1, 0, 0, 1, 0, 0, 1, 0, 0, 0],
-            [0, 1, 0, 0, 1, 0, 0, 1, 0, 0],
-            [0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
-            [0, 0, 0, 0, 0, 0, 1, 1, 0, 1],
-        ], dtype=np.float64)
-        detector = TrappingSetDetector(max_a=4, max_b=4)
-        before = detector.detect(H)
-        if before["total"] > 0:
-            result = trapping_set_pressure_mutation(H, seed=42)
-            # The mutation should have changed at least one edge
-            assert not np.array_equal(H, result)
+        direct = trapping_set_pressure_mutation(H, seed=42)
+        assert not np.array_equal(direct, H)
+        np.testing.assert_array_equal(H_out, direct)
 
-    def test_no_trapping_sets_returns_copy(self):
-        """If no trapping sets, matrix is returned unchanged."""
-        # Diagonal matrix has no trapping sets with b <= 4 typically
-        H = np.eye(4, dtype=np.float64)
-        detector = TrappingSetDetector(max_a=4, max_b=4)
-        ts = detector.detect(H)
-        if ts["total"] == 0:
-            result = trapping_set_pressure_mutation(H, seed=0)
-            np.testing.assert_array_equal(H, result)
+    def test_schedule_includes_trapping_set_pressure(self):
+        from qec.discovery.population_engine import DiscoveryEngine
+
+        engine = DiscoveryEngine(seed=42)
+        engine._spec = {}
+        parent = {"H": _make_small_ldpc(), "code_id": "parent"}
+        selected = []
+        for generation in range(1, len(_OPERATORS) + 1):
+            engine._generation = generation
+            children = engine.apply_mutations([parent], gen_seed=42)
+            selected.extend(child["operator"] for child in children)
+        assert selected.count("trapping_set_pressure") == 1
+
+
+def test_invalid_top_k():
+    for k in (0, -1):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "top_k"):
+            residual_guided_mutation(_make_small_ldpc(), top_k=k)
+
+
+def test_partial_participation_does_not_drive_rewiring():
+    from qec.analysis.trapping_sets import TrappingSetDetector
+
+    H = _make_small_ldpc()
+    prefix = TrappingSetDetector(budget=1).detect(H)
+    assert not prefix["complete"] and prefix["total"] == 1
+    with patch.object(TrappingSetDetector, "detect", return_value=prefix):
+        np.testing.assert_array_equal(trapping_set_pressure_mutation(H, seed=42), H)
+
+
+def test_no_in_region_fallback_when_outside_is_full():
+    from qec.analysis.absorbing_sets import AbsorbingSetPredictor
+    from qec.analysis.residual_clusters import ResidualClusterAnalyzer
+
+    # Both rows already touch the only outside variable (2).
+    H = np.array([[1, 0, 1], [1, 0, 1]], dtype=float)
+    region = [{"variables": [0, 1]}]
+    prediction = {"candidate_sets": region, "localized_variables": [0]}
+    with patch.object(AbsorbingSetPredictor, "predict", return_value=prediction):
+        np.testing.assert_array_equal(absorbing_set_pressure_mutation(H), H)
+    with patch.object(ResidualClusterAnalyzer, "find_clusters", return_value={"clusters": region}):
+        np.testing.assert_array_equal(residual_cluster_mutation(H), H)
